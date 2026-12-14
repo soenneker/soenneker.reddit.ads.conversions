@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net.Mail;
@@ -34,7 +35,7 @@ public sealed class RedditAdsConversions(IRedditAdsOpenApiClientUtil clientUtil)
     public ComponentsSchemaPixelConversionEventUser CreateUser(string? email = null, string? phoneNumber = null, string? externalId = null) => new()
     {
         Email = email is null ? null : Hash(CanonicalizeEmail(email)),
-        PhoneNumber = phoneNumber is null ? null : Hash(CanonicalizePhone(phoneNumber)),
+        PhoneNumber = phoneNumber is null ? null : HashPhone(phoneNumber),
         ExternalId = externalId is null ? null : Hash(RequireIdentifier(externalId))
     };
 
@@ -82,22 +83,34 @@ public sealed class RedditAdsConversions(IRedditAdsOpenApiClientUtil clientUtil)
         if (!MailAddress.TryCreate(email, out MailAddress? parsed) || parsed.Address != email)
             throw new ArgumentException("Provide an email address without a display name.", nameof(email));
         int separator = email.LastIndexOf('@');
-        string local = email[..separator].Split('+')[0].Replace(".", "", StringComparison.Ordinal);
+        int plus = email.AsSpan(0, separator).IndexOf('+');
+        if (plus < 0 && !email.AsSpan(0, separator).Contains('.')) return email;
+        string local = email[..(plus < 0 ? separator : plus)].Replace(".", "", StringComparison.Ordinal);
         if (local.Length == 0)
             throw new ArgumentException("The canonical email local part cannot be empty.", nameof(email));
         return local + email[separator..];
     }
 
-    private static string CanonicalizePhone(string phone)
+    private static string HashPhone(string phone)
     {
         phone = RequireIdentifier(phone).Trim();
         phone = Regex.Replace(phone, @"\s*(?:ext\.?|extension|x|#)\s*\d+\s*$", "", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-        if (phone.Any(c => !char.IsAsciiDigit(c) && c is not '+' and not ' ' and not '(' and not ')' and not '-' and not '.'))
-            throw new ArgumentException("Provide a phone number including its country code.", nameof(phone));
-        string digits = new(phone.Where(char.IsAsciiDigit).ToArray());
-        if (digits.Length is < 7 or > 15 || digits[0] == '0')
+        Span<char> digits = stackalloc char[16];
+        digits[0] = '+';
+        int length = 1;
+        foreach (char c in phone)
+        {
+            if (char.IsAsciiDigit(c))
+            {
+                if (length < digits.Length) digits[length] = c;
+                length++;
+            }
+            else if (c is not ('+' or ' ' or '(' or ')' or '-' or '.'))
+                throw new ArgumentException("Provide a phone number including its country code.", nameof(phone));
+        }
+        if (length is < 8 or > 16 || digits[1] == '0')
             throw new ArgumentException("Provide a phone number including its country code, with 7–15 digits.", nameof(phone));
-        return "+" + digits;
+        return Hash(digits[..length]);
     }
 
     private static string RequireIdentifier(string value)
@@ -106,5 +119,21 @@ public sealed class RedditAdsConversions(IRedditAdsOpenApiClientUtil clientUtil)
         return value;
     }
 
-    private static string Hash(string value) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+    private static string Hash(ReadOnlySpan<char> value)
+    {
+        Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
+        int length = value.Length <= 170 ? value.Length * 3 : Encoding.UTF8.GetByteCount(value);
+        byte[]? rented = null;
+        Span<byte> bytes = length <= 512 ? stackalloc byte[length] : (rented = ArrayPool<byte>.Shared.Rent(length));
+        try
+        {
+            int written = Encoding.UTF8.GetBytes(value, bytes);
+            SHA256.HashData(bytes[..written], digest);
+            return Convert.ToHexStringLower(digest);
+        }
+        finally
+        {
+            if (rented != null) ArrayPool<byte>.Shared.Return(rented, clearArray: true);
+        }
+    }
 }
