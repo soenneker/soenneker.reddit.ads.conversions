@@ -14,7 +14,7 @@ using Soenneker.Reddit.Ads.OpenApiClientUtil.Abstract;
 
 namespace Soenneker.Reddit.Ads.Conversions;
 
-public sealed class RedditAdsConversions(IRedditAdsOpenApiClientUtil clientUtil) : IRedditAdsConversions
+public sealed partial class RedditAdsConversions(IRedditAdsOpenApiClientUtil clientUtil) : IRedditAdsConversions
 {
     public ComponentsSchemaPixelConversionEvent CreateEvent(StandardTrackingType trackingType, string conversionId,
         DateTimeOffset? occurredAt = null, ComponentsSchemaPixelConversionEventActionSource actionSource = ComponentsSchemaPixelConversionEventActionSource.Website,
@@ -85,20 +85,40 @@ public sealed class RedditAdsConversions(IRedditAdsOpenApiClientUtil clientUtil)
         int separator = email.LastIndexOf('@');
         int plus = email.AsSpan(0, separator).IndexOf('+');
         if (plus < 0 && !email.AsSpan(0, separator).Contains('.')) return email;
-        string local = email[..(plus < 0 ? separator : plus)].Replace(".", "", StringComparison.Ordinal);
-        if (local.Length == 0)
+        int end = plus < 0 ? separator : plus;
+        int localLength = end - email.AsSpan(0, end).Count('.');
+        if (localLength == 0)
             throw new ArgumentException("The canonical email local part cannot be empty.", nameof(email));
-        return local + email[separator..];
+
+        return string.Create(localLength + email.Length - separator, (email, end, separator), static (destination, state) =>
+        {
+            int index = 0;
+            foreach (char c in state.email.AsSpan(0, state.end))
+                if (c != '.')
+                    destination[index++] = c;
+            state.email.AsSpan(state.separator).CopyTo(destination[index..]);
+        });
     }
+
+    [GeneratedRegex(@"\s*(?:ext\.?|extension|x|#)\s*\d+\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex PhoneExtension();
 
     private static string HashPhone(string phone)
     {
-        phone = RequireIdentifier(phone).Trim();
-        phone = Regex.Replace(phone, @"\s*(?:ext\.?|extension|x|#)\s*\d+\s*$", "", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        ReadOnlySpan<char> number = RequireIdentifier(phone).AsSpan().Trim();
+        if (number.ContainsAny("eExX#"))
+        {
+            foreach (ValueMatch match in PhoneExtension().EnumerateMatches(number))
+            {
+                number = number[..match.Index];
+                break;
+            }
+        }
+
         Span<char> digits = stackalloc char[16];
         digits[0] = '+';
         int length = 1;
-        foreach (char c in phone)
+        foreach (char c in number)
         {
             if (char.IsAsciiDigit(c))
             {
